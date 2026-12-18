@@ -8,7 +8,7 @@ Bot WhatsApp lokal untuk mengendalikan **Google Antigravity** langsung dari What
 - **Browser Automation MCP (`@playwright/mcp`)**: Menggerakkan Google Chrome dengan profil persisten (`browser-profile/`) atau menyambung ke Chrome lewat CDP (`BROWSER_CDP_ENDPOINT`).
 - **Second Brain Bersama (Obsidian-compatible)**: Folder `second-brain` terhubung ke Bot WA sekaligus `%USERPROFILE%\.gemini\GEMINI.md` milik Antigravity Desktop.
 - **Multi-Workspace & Global Skills**: Otomatis mendeteksi folder `scratch`, `AndroidStudioProjects`, serta skills lokal Antigravity.
-- **Kirim & Terima Media WA**: Foto/dokumen dari WA masuk ke `inbox/`, dan file/gambar yang ditaruh agen di `outbox/` otomatis dikirim balik ke WA.
+- **Kirim & Terima Media WA**: Foto, voice note/audio, video pendek (maks 15 MB), dan dokumen dari WA masuk ke `inbox/`, dan file/gambar/audio yang ditaruh agen di `outbox/` otomatis dikirim balik ke WA.
 
 ## Persiapan Awal
 1. Salin `.env.example` menjadi `.env`, lalu isi `GEMINI_API_KEY` dari [Google AI Studio](https://aistudio.google.com/apikey).

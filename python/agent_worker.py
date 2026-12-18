@@ -15,6 +15,7 @@ from typing import Any
 from dotenv import load_dotenv
 from google.antigravity import (
     Agent,
+    Audio,
     CapabilitiesConfig,
     CompactionConfig,
     Document,
@@ -22,6 +23,7 @@ from google.antigravity import (
     LocalAgentConfig,
     LocalOpenAIAgentConfig,
     ToolOutputTruncationConfig,
+    Video,
 )
 from google.antigravity.hooks import policy
 from google.antigravity.types import McpStdioServer, SessionContinuationMode
@@ -251,7 +253,7 @@ def collect_new_outbox_files(before: dict[str, int]) -> list[dict[str, str]]:
 def build_chat_content(
     prompt: str, attachments: list[dict[str, Any]] | None
 ) -> str | list[Any]:
-  """Builds SDK prompt content, wrapping inbound images/documents when present."""
+  """Builds SDK prompt content, wrapping inbound images, audio, video, or documents."""
   if not attachments:
     return prompt
 
@@ -264,10 +266,15 @@ def build_chat_content(
     if not file_path.is_file():
       continue
     data = file_path.read_bytes()
-    mime_type = att.get("mimeType") or "application/octet-stream"
+    raw_mime = att.get("mimeType") or "application/octet-stream"
+    mime_type = raw_mime.split(";")[0].strip().lower()
     file_name = att.get("fileName") or file_path.name
     if mime_type.startswith("image/"):
       parts.append(Image(data=data, mime_type=mime_type, description=file_name))
+    elif mime_type.startswith("audio/"):
+      parts.append(Audio(data=data, mime_type=mime_type, description=file_name))
+    elif mime_type.startswith("video/"):
+      parts.append(Video(data=data, mime_type=mime_type, description=file_name))
     else:
       parts.append(Document(data=data, mime_type=mime_type, description=file_name))
 
@@ -479,7 +486,13 @@ async def handle_request(
       if not prompt and not attachments:
         return {"id": req_id, "ok": False, "error": "Pesan kosong."}
       if not prompt:
-        prompt = "Tolong analisis file/gambar yang aku kirim ini."
+        first_mime = (attachments[0].get("mimeType") or "").lower()
+        if first_mime.startswith("audio/"):
+          prompt = "Dengarkan audio/voice note ini, lalu transkrip dan jawab atau kerjakan perintah di dalamnya."
+        elif first_mime.startswith("video/"):
+          prompt = "Tonton dan analisis isi video ini (termasuk suara/teks di dalamnya)."
+        else:
+          prompt = "Tolong analisis file/gambar yang aku kirim ini."
       reply, out_attachments = await manager.chat(prompt, attachments)
       return {
           "id": req_id,

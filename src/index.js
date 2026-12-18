@@ -26,6 +26,7 @@ const ALLOW_SELF_CHAT = (process.env.ALLOW_SELF_CHAT || 'true').toLowerCase() ==
 const ALLOWED_NUMBERS = parseAllowedNumbers(process.env.ALLOWED_NUMBERS || '');
 const BOT_NAME = (process.env.BOT_NAME || 'Sean').trim() || 'Sean';
 const MAX_WA_CHUNK = 3500;
+const MAX_INBOUND_MEDIA_BYTES = Number(process.env.MAX_INBOUND_MEDIA_MB || 15) * 1024 * 1024;
 const BOT_ZERO_WIDTH_MARKER = '\u200B';
 const BOT_START_EPOCH_SEC = Math.floor(Date.now() / 1000) - 5;
 
@@ -102,6 +103,11 @@ function extFromMime(mimeType) {
   if (mimeType.includes('png')) return '.png';
   if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return '.jpg';
   if (mimeType.includes('webp')) return '.webp';
+  if (mimeType.includes('ogg')) return '.ogg';
+  if (mimeType.includes('mpeg') || mimeType.includes('mp3')) return '.mp3';
+  if (mimeType.includes('mp4')) return '.mp4';
+  if (mimeType.includes('quicktime') || mimeType.includes('mov')) return '.mov';
+  if (mimeType.includes('webm')) return '.webm';
   if (mimeType.includes('pdf')) return '.pdf';
   if (mimeType.includes('plain')) return '.txt';
   return '.bin';
@@ -111,10 +117,24 @@ async function extractInboundAttachments(sock, msg) {
   const m = unwrapMessageContent(msg.message);
   if (!m) return [];
 
-  const mediaNode = m.imageMessage || m.documentMessage;
+  const mediaNode =
+    m.imageMessage ||
+    m.documentMessage ||
+    m.audioMessage ||
+    m.videoMessage ||
+    m.ptvMessage;
   if (!mediaNode) return [];
 
-  const mimeType = mediaNode.mimetype || 'application/octet-stream';
+  const fileSize = Number(mediaNode.fileLength || 0);
+  if (fileSize > MAX_INBOUND_MEDIA_BYTES) {
+    const maxMb = Math.round(MAX_INBOUND_MEDIA_BYTES / (1024 * 1024));
+    throw new Error(
+      `Ukuran file/video terlalu besar (${Math.round(fileSize / (1024 * 1024))} MB). Maksimal ${maxMb} MB agar tetap muat di kuota Free Tier.`
+    );
+  }
+
+  const rawMime = mediaNode.mimetype || 'application/octet-stream';
+  const mimeType = rawMime.split(';')[0].trim().toLowerCase();
   const rawName =
     m.documentMessage?.fileName ||
     `wa_${Date.now()}${extFromMime(mimeType)}`;
@@ -226,6 +246,12 @@ async function sendTrackedAttachments(sock, jid, attachments, quotedMsg) {
         { video: buffer, caption: `${BOT_ZERO_WIDTH_MARKER}${fileName}` },
         quotedMsg ? { quoted: quotedMsg } : {}
       );
+    } else if (mime.startsWith('audio/')) {
+      sent = await sock.sendMessage(
+        jid,
+        { audio: buffer, mimetype: mime, ptt: false },
+        quotedMsg ? { quoted: quotedMsg } : {}
+      );
     } else {
       sent = await sock.sendMessage(
         jid,
@@ -249,7 +275,7 @@ async function sendReaction(sock, jid, msgKey, emoji) {
 function helpText() {
   return [
     `*${BOT_NAME} (Antigravity WhatsApp Bot)*`,
-    `Kirim teks, gambar/screenshot, atau dokumen untuk dikerjakan oleh ${BOT_NAME} di PC kamu.`,
+    `Kirim teks, gambar/screenshot, voice note/audio, video pendek, atau dokumen untuk dikerjakan oleh ${BOT_NAME} di PC kamu.`,
     '',
     '*Perintah Bot:*',
     '• `/help` — Daftar perintah ini',
@@ -322,7 +348,13 @@ async function handleIncomingMessage(sock, msg) {
   if (text.startsWith(BOT_ZERO_WIDTH_MARKER)) return;
 
   const m = unwrapMessageContent(msg.message);
-  const hasSupportedMedia = Boolean(m?.imageMessage || m?.documentMessage);
+  const hasSupportedMedia = Boolean(
+    m?.imageMessage ||
+      m?.documentMessage ||
+      m?.audioMessage ||
+      m?.videoMessage ||
+      m?.ptvMessage
+  );
   if (!text && !hasSupportedMedia) return;
 
   if (!isAuthorized(sock, msg)) {
@@ -381,18 +413,24 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   let payload;
-  if (text.startsWith('/ws ')) {
-    payload = { type: 'set_workspace', workspace: text.slice(4).trim() };
-  } else if (text === '/ws') {
-    await sendTrackedReply(sock, remoteJid, 'Format: `/ws C:\\path\\ke\\folder`', msg);
+  try {
+    if (text.startsWith('/ws ')) {
+      payload = { type: 'set_workspace', workspace: text.slice(4).trim() };
+    } else if (text === '/ws') {
+      await sendTrackedReply(sock, remoteJid, 'Format: `/ws C:\\path\\ke\\folder`', msg);
+      return;
+    } else if (text.startsWith('/model ')) {
+      payload = { type: 'set_model', model: text.slice(7).trim() };
+    } else if (text.startsWith('/backend ')) {
+      payload = { type: 'set_backend', backend: text.slice(9).trim() };
+    } else {
+      const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
+      payload = { type: 'chat', text, attachments };
+    }
+  } catch (err) {
+    await sendReaction(sock, remoteJid, msg.key, '❌');
+    await sendTrackedReply(sock, remoteJid, `❌ ${err.message}`, msg);
     return;
-  } else if (text.startsWith('/model ')) {
-    payload = { type: 'set_model', model: text.slice(7).trim() };
-  } else if (text.startsWith('/backend ')) {
-    payload = { type: 'set_backend', backend: text.slice(9).trim() };
-  } else {
-    const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
-    payload = { type: 'chat', text, attachments };
   }
 
   await executeQueuedTask(sock, remoteJid, msg, payload);
