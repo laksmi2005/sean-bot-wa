@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from google.antigravity import (
     Agent,
     Audio,
+    BuiltinTools,
     CapabilitiesConfig,
     CompactionConfig,
     Document,
@@ -334,8 +335,10 @@ def build_chat_content(
       media_parts.append(Audio(data=data, mime_type=mime_type, description=file_name))
     elif mime_type in SUPPORTED_VIDEO_MIMES:
       media_parts.append(Video(data=data, mime_type=mime_type, description=file_name))
-    elif mime_type in SUPPORTED_DOCUMENT_MIMES:
+    elif mime_type == "application/pdf":
       media_parts.append(Document(data=data, mime_type=mime_type, description=file_name))
+    # Text/code/.ipynb files stay on disk in inbox/ and are read on demand via
+    # inspect_notebook or view_file so they don't bloat every conversation step.
 
   if not saved_notes:
     return prompt
@@ -481,6 +484,13 @@ class AgentSessionManager:
     common: dict[str, Any] = {
         "system_instructions": build_system_instructions(),
         "capabilities": CapabilitiesConfig(
+            enable_subagents=False,
+            disabled_tools=[
+                BuiltinTools.ASK_QUESTION,
+                BuiltinTools.INVOKE_SUBAGENT,
+                BuiltinTools.RUN_WORKFLOW,
+                BuiltinTools.SCHEDULE,
+            ],
             mcp_max_output_bytes=max_mcp_bytes,
             tool_output_truncation_config=ToolOutputTruncationConfig(
                 max_tokens=max_tool_tokens
@@ -490,7 +500,7 @@ class AgentSessionManager:
         "policies": [policy.allow_all()],
         "workspaces": self.workspaces,
         "mcp_servers": self.mcp_servers or None,
-        "skills_paths": self.skills_paths or None,
+        "skills_paths": self.skills_paths if os.getenv("ENABLE_SKILLS", "false").lower() == "true" else None,
         "tools": all_tools,
     }
     if self._conversation_id:
@@ -605,7 +615,13 @@ class AgentSessionManager:
     if notes:
       return notes[-1]
     if errors:
-      return f"Proses terhenti karena error: {errors[-1]}"
+      err_str = errors[-1]
+      if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+        return (
+            "Kuota sementara Gemini Free Tier sedang penuh (limit 250rb input token/menit). "
+            "Tunggu sekitar 35–60 detik lalu kirim ulang perintahmu."
+        )
+      return f"Proses terhenti karena error: {err_str}"
     if tool_names:
       unique_tools = ", ".join(dict.fromkeys(tool_names))
       return (
