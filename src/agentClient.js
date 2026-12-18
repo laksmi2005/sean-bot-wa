@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -8,8 +9,9 @@ const DEFAULT_TIMEOUT_MS = Number(process.env.CHAT_TIMEOUT_MS || 600_000);
 /**
  * Manages the persistent Python Antigravity SDK worker over JSON-lines stdio.
  */
-export class AgentClient {
+export class AgentClient extends EventEmitter {
   constructor(projectRoot) {
+    super();
     this.projectRoot = projectRoot;
     this.pythonExe = this.#resolvePythonPath();
     this.workerScript = path.join(projectRoot, 'python', 'agent_worker.py');
@@ -64,6 +66,11 @@ export class AgentClient {
           settled = true;
           console.log('[bridge] Antigravity worker ready. Workspaces:', msg.workspaces);
           resolve(msg);
+          return;
+        }
+
+        if (msg.type === 'notify') {
+          this.emit('notify', msg);
           return;
         }
 
@@ -127,6 +134,13 @@ export class AgentClient {
    */
   requestImmediate(payload, timeoutMs = 15_000) {
     return this.#sendNow(payload, timeoutMs);
+  }
+
+  /**
+   * Returns true if any chat/config request is currently waiting for a reply.
+   */
+  isBusy() {
+    return this.pending.size > 0;
   }
 
   /**

@@ -35,6 +35,7 @@ from google.antigravity.types import (
     SessionContinuationMode,
 )
 
+from background_jobs import BackgroundJobManager
 from google_workspace_tools import get_workspace_tools, is_google_authorized
 
 # Keep stdout strictly reserved for JSON-lines IPC with Node.js.
@@ -106,7 +107,16 @@ def build_system_instructions() -> str:
       "request is ambiguous (e.g. 'itu teksnya'); ask the user to clarify.\n"
       "- You CANNOT watch or listen to videos on TikTok/Instagram Reels. If a TikTok/IG "
       "link only shows a video player or login wall without transcript/caption text, "
-      "say so honestly right away instead of retrying or scrolling repeatedly."
+      "say so honestly right away instead of retrying or scrolling repeatedly.\n\n"
+      "LONG-RUNNING TASKS & PROACTIVE WA UPDATES:\n"
+      "- For tasks that take >1-2 minutes (e.g., running ML `.ipynb` notebooks, heavy "
+      "Python training, large builds, or multi-file downloads), DO NOT block waiting for "
+      "completion inside a chat turn. Start them via `start_background_job(...)` and "
+      "reply right away with the Job ID. Background jobs report progress automatically "
+      "every few minutes and when finished without consuming LLM tokens.\n"
+      f"- To run a `.ipynb` notebook locally with per-cell progress, use `{PROJECT_ROOT / 'python' / 'run_notebook.py'}` "
+      "with the active Python executable inside `start_background_job`.\n"
+      "- You can also send immediate mid-turn progress messages via `send_whatsapp_update(message)`."
   )
 
 
@@ -339,7 +349,8 @@ def build_chat_content(
 class AgentSessionManager:
   """Owns the active Antigravity Agent session and handles lifecycle."""
 
-  def __init__(self) -> None:
+  def __init__(self, job_manager: BackgroundJobManager) -> None:
+    self.job_manager = job_manager
     self.workspaces: list[str] = resolve_initial_workspaces(
         os.getenv("AGENT_WORKSPACES")
     )
@@ -357,10 +368,72 @@ class AgentSessionManager:
     self.chat_lock = asyncio.Lock()
     self.is_busy = False
 
+  def _build_background_tools(self) -> list[Any]:
+    jm = self.job_manager
+
+    async def start_background_job(
+        command: str,
+        label: str = "",
+        cwd: str = "",
+        notify_every_minutes: int = 10,
+    ) -> str:
+      """Starts a long-running shell command in the background and notifies WhatsApp on progress/completion.
+
+      Args:
+        command: PowerShell (Windows) or shell (Linux) command to execute.
+        label: Short human-readable label for the job.
+        cwd: Working directory path (defaults to bot project root).
+        notify_every_minutes: Interval in minutes for periodic progress updates (default 10).
+      """
+      return await jm.start_job(
+          command=command,
+          label=label,
+          cwd=cwd,
+          notify_every_minutes=notify_every_minutes,
+      )
+
+    def list_background_jobs() -> str:
+      """Lists active and recent background jobs with their status and elapsed time."""
+      return jm.list_jobs_text()
+
+    def get_background_job_log(job_id: str, tail_lines: int = 40) -> str:
+      """Reads the recent log lines of a background job.
+
+      Args:
+        job_id: The numeric job ID (e.g. '1').
+        tail_lines: Number of trailing lines to return.
+      """
+      return jm.get_job_log(job_id=job_id, tail_lines=tail_lines)
+
+    async def stop_background_job(job_id: str) -> str:
+      """Terminates a running background job.
+
+      Args:
+        job_id: The numeric job ID to stop.
+      """
+      return await jm.stop_job(job_id=job_id)
+
+    def send_whatsapp_update(message: str) -> str:
+      """Sends an immediate progress message to the active WhatsApp chat mid-turn.
+
+      Args:
+        message: The status or progress message to send to the user on WhatsApp.
+      """
+      return jm.send_whatsapp_update(message=message)
+
+    return [
+        start_background_job,
+        list_background_jobs,
+        get_background_job_log,
+        stop_background_job,
+        send_whatsapp_update,
+    ]
+
   def _build_config(self) -> LocalAgentConfig | LocalOpenAIAgentConfig:
     max_mcp_bytes = int(os.getenv("MCP_MAX_OUTPUT_BYTES", "12000"))
     max_tool_tokens = int(os.getenv("TOOL_OUTPUT_MAX_TOKENS", "3000"))
     compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "25000"))
+    all_tools = [*get_workspace_tools(), *self._build_background_tools()]
     common: dict[str, Any] = {
         "system_instructions": build_system_instructions(),
         "capabilities": CapabilitiesConfig(
@@ -374,7 +447,7 @@ class AgentSessionManager:
         "workspaces": self.workspaces,
         "mcp_servers": self.mcp_servers or None,
         "skills_paths": self.skills_paths or None,
-        "tools": get_workspace_tools(),
+        "tools": all_tools,
     }
     if self._conversation_id:
       common["conversation_id"] = self._conversation_id
@@ -536,6 +609,9 @@ async def handle_request(
 
   try:
     if req_type == "chat":
+      chat_id = (req.get("chatId") or "").strip()
+      if chat_id:
+        manager.job_manager.active_chat_id = chat_id
       prompt = (req.get("text") or "").strip()
       attachments = req.get("attachments") or []
       if not prompt and not attachments:
@@ -597,6 +673,9 @@ async def handle_request(
 
     if req_type == "memory":
       return {"id": req_id, "ok": True, "reply": read_memory_summary()}
+
+    if req_type == "jobs":
+      return {"id": req_id, "ok": True, "reply": manager.job_manager.list_jobs_text()}
 
     if req_type == "status":
       active = manager._agent is not None
@@ -686,7 +765,13 @@ async def main() -> None:
 
   load_dotenv(PROJECT_ROOT / ".env")
 
-  manager = AgentSessionManager()
+  job_manager = BackgroundJobManager(
+      emit_fn=emit,
+      project_root=PROJECT_ROOT,
+      outbox_dir=OUTBOX_DIR,
+      logs_dir=PROJECT_ROOT / "logs",
+  )
+  manager = AgentSessionManager(job_manager=job_manager)
   emit({"type": "ready", "workspaces": manager.workspaces})
 
   line_queue = await read_stdin_lines()
@@ -713,6 +798,7 @@ async def main() -> None:
   finally:
     for t in list(active_tasks):
       t.cancel()
+    await job_manager.stop_all()
     await manager.close()
 
 

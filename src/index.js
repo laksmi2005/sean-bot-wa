@@ -282,6 +282,7 @@ function helpText() {
     '*Perintah Bot:*',
     '• `/help` — Daftar perintah ini',
     '• `/status` — Cek kondisi, model, browser MCP, & workspace aktif',
+    '• `/jobs` — Cek daftar tugas background yang sedang berjalan',
     '• `/projects` — Daftar folder project di PC kamu',
     '• `/memory` — Lihat catatan Second Brain bersama',
     '• `/ws <path>` — Pindah workspace utama ke folder tertentu',
@@ -374,7 +375,7 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   // Immediate read-only commands bypass the active chat queue.
-  if (text === '/status' || text === '/projects' || text === '/memory') {
+  if (text === '/status' || text === '/projects' || text === '/memory' || text === '/jobs') {
     const type = text.slice(1);
     try {
       const res = await agentClient.requestImmediate({ type });
@@ -408,7 +409,12 @@ async function handleIncomingMessage(sock, msg) {
     const spaceIdx = text.indexOf(' ');
     const followUpPrompt = spaceIdx > 0 ? text.slice(spaceIdx + 1).trim() : '';
     await sendReaction(sock, remoteJid, msg.key, '🔄');
-    await agentClient.abortAndRestart();
+
+    if (agentClient.isBusy()) {
+      await agentClient.abortAndRestart();
+    } else {
+      await agentClient.requestImmediate({ type: 'reset' });
+    }
 
     if (!followUpPrompt && !hasSupportedMedia) {
       await sendTrackedReply(sock, remoteJid, '🔄 Sesi baru dimulai. Silakan kirim perintah berikutnya.', msg);
@@ -418,6 +424,7 @@ async function handleIncomingMessage(sock, msg) {
     const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
     await executeQueuedTask(sock, remoteJid, msg, {
       type: 'chat',
+      chatId: remoteJid,
       text: followUpPrompt,
       attachments,
     });
@@ -477,6 +484,7 @@ function enqueueChatBatch(sock, remoteJid, msg, text, attachments) {
     const mergedText = batch.texts.join('\n').trim();
     executeQueuedTask(sock, remoteJid, batch.lastMsg, {
       type: 'chat',
+      chatId: remoteJid,
       text: mergedText,
       attachments: batch.attachments,
     }).catch((err) => {
@@ -504,6 +512,21 @@ async function startBot() {
     auth: state,
     logger: pino({ level: 'silent' }),
     markOnlineOnConnect: false,
+  });
+
+  agentClient.removeAllListeners('notify');
+  agentClient.on('notify', async (ev) => {
+    try {
+      if (!ev?.chatId) return;
+      if (ev.text) {
+        await sendTrackedReply(sock, ev.chatId, ev.text);
+      }
+      if (Array.isArray(ev.attachments) && ev.attachments.length > 0) {
+        await sendTrackedAttachments(sock, ev.chatId, ev.attachments);
+      }
+    } catch (err) {
+      logLine('ERROR', `Proactive notify send failed: ${err.message}`);
+    }
   });
 
   sock.ev.on('creds.update', saveCreds);

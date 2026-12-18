@@ -29,6 +29,7 @@ cd <path-ke-folder-repo>
 ## Perintah di WhatsApp
 - `/help` — Daftar perintah
 - `/status` — Cek kondisi, model, Browser MCP, Google Workspace, & workspace aktif
+- `/jobs` — Cek daftar tugas background yang sedang berjalan
 - `/projects` — Daftar folder project di PC
 - `/memory` — Baca catatan Second Brain bersama
 - `/ws <path>` — Pindah workspace utama (mis. `/ws C:\path\ke\project`)
