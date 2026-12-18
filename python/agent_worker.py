@@ -432,7 +432,7 @@ class AgentSessionManager:
   def _build_config(self) -> LocalAgentConfig | LocalOpenAIAgentConfig:
     max_mcp_bytes = int(os.getenv("MCP_MAX_OUTPUT_BYTES", "12000"))
     max_tool_tokens = int(os.getenv("TOOL_OUTPUT_MAX_TOKENS", "3000"))
-    compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "25000"))
+    compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "80000"))
     all_tools = [*get_workspace_tools(), *self._build_background_tools()]
     common: dict[str, Any] = {
         "system_instructions": build_system_instructions(),
