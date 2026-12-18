@@ -456,9 +456,9 @@ class AgentSessionManager:
       wd = workdir.strip() or str(nb_resolved.parent)
       runner = PROJECT_ROOT / "python" / "run_notebook.py"
       if IS_WINDOWS:
-        cmd = f'& "{sys.executable}" "{runner}" "{nb_resolved}" "{wd}"'
+        cmd = f'& "{sys.executable}" -u "{runner}" "{nb_resolved}" "{wd}"'
       else:
-        cmd = f'"{sys.executable}" "{runner}" "{nb_resolved}" "{wd}"'
+        cmd = f'"{sys.executable}" -u "{runner}" "{nb_resolved}" "{wd}"'
       return await jm.start_job(
           command=cmd,
           label=f"notebook {nb_resolved.name}",

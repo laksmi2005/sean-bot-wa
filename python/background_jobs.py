@@ -207,15 +207,19 @@ class BackgroundJobManager:
     log_path = self._logs_dir / f"job_{job_id}.log"
     outbox_before = self._snapshot_outbox()
 
-    log_file = log_path.open("w", encoding="utf-8", errors="replace")
+    log_file = log_path.open("wb")
     try:
       if os.name == "nt":
         proc = await asyncio.create_subprocess_exec(
             "powershell.exe",
             "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
             "-Command",
             cleaned_cmd,
             cwd=str(work_dir.resolve()),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=log_file,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -223,6 +227,7 @@ class BackgroundJobManager:
         proc = await asyncio.create_subprocess_shell(
             cleaned_cmd,
             cwd=str(work_dir.resolve()),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=log_file,
             stderr=asyncio.subprocess.STDOUT,
         )
