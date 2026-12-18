@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -45,6 +46,12 @@ def _run_shell_magic(cmd: str, cwd: pathlib.Path) -> None:
   cleaned = cmd.strip()
   if not cleaned:
     return
+  # Route !pip / !pip3 to the active Python environment instead of global PATH pip.
+  cleaned = re.sub(
+      r"^(?:pip3|pip)\b",
+      lambda _m: f'"{sys.executable}" -m pip',
+      cleaned,
+  )
   print(f"  [shell] {cleaned}", flush=True)
   res = subprocess.run(cleaned, shell=True, cwd=str(cwd), check=False)
   if res.returncode != 0:
@@ -52,6 +59,7 @@ def _run_shell_magic(cmd: str, cwd: pathlib.Path) -> None:
 
 
 def run_notebook(nb_path: pathlib.Path, workdir: pathlib.Path) -> int:
+  os.environ.setdefault("MPLBACKEND", "Agg")
   data = json.loads(nb_path.read_text(encoding="utf-8"))
   cells = data.get("cells", [])
   code_cells = [

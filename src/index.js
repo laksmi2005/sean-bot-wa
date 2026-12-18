@@ -27,6 +27,8 @@ const ALLOWED_NUMBERS = parseAllowedNumbers(process.env.ALLOWED_NUMBERS || '');
 const BOT_NAME = (process.env.BOT_NAME || 'Sean').trim() || 'Sean';
 const MAX_WA_CHUNK = 3500;
 const MAX_INBOUND_MEDIA_BYTES = Number(process.env.MAX_INBOUND_MEDIA_MB || 15) * 1024 * 1024;
+const MAX_OUTBOUND_MEDIA_BYTES = Number(process.env.MAX_OUTBOUND_MEDIA_MB || 50) * 1024 * 1024;
+const MAX_OUTBOUND_FILES = Number(process.env.MAX_OUTBOUND_FILES || 10);
 const MESSAGE_BATCH_MS = Number(process.env.MESSAGE_BATCH_MS || 3500);
 const BOT_ZERO_WIDTH_MARKER = '\u200B';
 const BOT_START_EPOCH_SEC = Math.floor(Date.now() / 1000) - 5;
@@ -229,11 +231,27 @@ async function sendTrackedReply(sock, jid, text, quotedMsg) {
 }
 
 async function sendTrackedAttachments(sock, jid, attachments, quotedMsg) {
+  const skippedNotes = [];
+  let sentCount = 0;
+
   for (const att of attachments) {
     if (!att?.path || !fs.existsSync(att.path)) continue;
+    const stat = fs.statSync(att.path);
+    const fileName = att.fileName || path.basename(att.path);
+
+    if (stat.size > MAX_OUTBOUND_MEDIA_BYTES) {
+      const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+      skippedNotes.push(`• \`${fileName}\` (${sizeMb} MB — tersimpan di \`${att.path}\`)`);
+      continue;
+    }
+
+    if (sentCount >= MAX_OUTBOUND_FILES) {
+      skippedNotes.push(`• \`${fileName}\` (batas ${MAX_OUTBOUND_FILES} file/chat — tersimpan di \`${att.path}\`)`);
+      continue;
+    }
+
     const buffer = fs.readFileSync(att.path);
     const mime = att.mimeType || 'application/octet-stream';
-    const fileName = att.fileName || path.basename(att.path);
 
     let sent;
     if (mime.startsWith('image/')) {
@@ -262,6 +280,16 @@ async function sendTrackedAttachments(sock, jid, attachments, quotedMsg) {
       );
     }
     rememberSentId(sent);
+    sentCount += 1;
+  }
+
+  if (skippedNotes.length > 0) {
+    await sendTrackedReply(
+      sock,
+      jid,
+      `ℹ️ *File hasil tersimpan di PC (tidak dikirim via WA karena ukuran/jumlah):*\n${skippedNotes.slice(0, 15).join('\n')}`,
+      quotedMsg
+    );
   }
 }
 
