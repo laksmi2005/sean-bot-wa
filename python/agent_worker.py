@@ -26,7 +26,14 @@ from google.antigravity import (
     Video,
 )
 from google.antigravity.hooks import policy
-from google.antigravity.types import McpStdioServer, SessionContinuationMode
+from google.antigravity.types import (
+    McpStdioServer,
+    SUPPORTED_AUDIO_MIMES,
+    SUPPORTED_DOCUMENT_MIMES,
+    SUPPORTED_IMAGE_MIMES,
+    SUPPORTED_VIDEO_MIMES,
+    SessionContinuationMode,
+)
 
 from google_workspace_tools import get_workspace_tools, is_google_authorized
 
@@ -250,14 +257,47 @@ def collect_new_outbox_files(before: dict[str, int]) -> list[dict[str, str]]:
   return created
 
 
+EXT_MIME_OVERRIDES: dict[str, str] = {
+    ".ipynb": "application/json",
+    ".json": "application/json",
+    ".py": "text/plain",
+    ".dart": "text/plain",
+    ".js": "text/javascript",
+    ".ts": "text/plain",
+    ".tsx": "text/plain",
+    ".jsx": "text/plain",
+    ".sql": "text/plain",
+    ".md": "text/plain",
+    ".yaml": "text/plain",
+    ".yml": "text/plain",
+    ".toml": "text/plain",
+    ".env": "text/plain",
+    ".log": "text/plain",
+    ".sh": "text/plain",
+    ".ps1": "text/plain",
+}
+
+
+def _resolve_attachment_mime(file_path: pathlib.Path, raw_mime: str | None) -> str:
+  cleaned = (raw_mime or "application/octet-stream").split(";")[0].strip().lower()
+  if cleaned not in ("", "application/octet-stream", "binary/octet-stream"):
+    return cleaned
+  ext = file_path.suffix.lower()
+  if ext in EXT_MIME_OVERRIDES:
+    return EXT_MIME_OVERRIDES[ext]
+  guessed, _ = mimetypes.guess_type(str(file_path))
+  return (guessed or "application/octet-stream").lower()
+
+
 def build_chat_content(
     prompt: str, attachments: list[dict[str, Any]] | None
 ) -> str | list[Any]:
-  """Builds SDK prompt content, wrapping inbound images, audio, video, or documents."""
+  """Builds SDK prompt content, wrapping supported media and linking local file paths."""
   if not attachments:
     return prompt
 
-  parts: list[Any] = [prompt]
+  media_parts: list[Any] = []
+  saved_notes: list[str] = []
   for att in attachments:
     raw_path = att.get("path")
     if not raw_path:
@@ -266,19 +306,28 @@ def build_chat_content(
     if not file_path.is_file():
       continue
     data = file_path.read_bytes()
-    raw_mime = att.get("mimeType") or "application/octet-stream"
-    mime_type = raw_mime.split(";")[0].strip().lower()
+    mime_type = _resolve_attachment_mime(file_path, att.get("mimeType"))
     file_name = att.get("fileName") or file_path.name
-    if mime_type.startswith("image/"):
-      parts.append(Image(data=data, mime_type=mime_type, description=file_name))
-    elif mime_type.startswith("audio/"):
-      parts.append(Audio(data=data, mime_type=mime_type, description=file_name))
-    elif mime_type.startswith("video/"):
-      parts.append(Video(data=data, mime_type=mime_type, description=file_name))
-    else:
-      parts.append(Document(data=data, mime_type=mime_type, description=file_name))
+    saved_notes.append(f"- `{file_path}` (nama: `{file_name}`, mime: `{mime_type}`)")
 
-  return parts if len(parts) > 1 else prompt
+    if mime_type in SUPPORTED_IMAGE_MIMES:
+      media_parts.append(Image(data=data, mime_type=mime_type, description=file_name))
+    elif mime_type in SUPPORTED_AUDIO_MIMES:
+      media_parts.append(Audio(data=data, mime_type=mime_type, description=file_name))
+    elif mime_type in SUPPORTED_VIDEO_MIMES:
+      media_parts.append(Video(data=data, mime_type=mime_type, description=file_name))
+    elif mime_type in SUPPORTED_DOCUMENT_MIMES:
+      media_parts.append(Document(data=data, mime_type=mime_type, description=file_name))
+
+  if not saved_notes:
+    return prompt
+
+  enriched_prompt = (
+      f"{prompt}\n\n[Lampiran file dari WhatsApp tersimpan di PC:\n"
+      + "\n".join(saved_notes)
+      + "\nGunakan tool file/terminal untuk membaca atau memproses file tersebut jika diperlukan.]"
+  )
+  return [enriched_prompt, *media_parts] if media_parts else enriched_prompt
 
 
 class AgentSessionManager:
