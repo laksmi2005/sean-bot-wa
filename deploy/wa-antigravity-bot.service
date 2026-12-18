@@ -1,0 +1,16 @@
+[Unit]
+Description=Antigravity WhatsApp Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/wa-antigravity-bot
+ExecStart=/usr/bin/env node /home/ubuntu/wa-antigravity-bot/src/index.js
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

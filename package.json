@@ -1,0 +1,18 @@
+{
+  "name": "wa-antigravity-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local WhatsApp QR bridge for Google Antigravity Agent SDK",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@playwright/mcp": "^0.0.87",
+    "@whiskeysockets/baileys": "^7.2.2",
+    "dotenv": "^16.4.7",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

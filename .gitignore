@@ -1,0 +1,17 @@
+.venv/
+node_modules/
+auth_info_baileys/
+browser-profile/
+inbox/
+outbox/
+sessions/
+.env
+google_credentials.json
+google_token.json
+__pycache__/
+*.pyc
+logs/
+*.log
+workspaces/
+projects/
+second-brain/

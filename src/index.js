@@ -1,0 +1,470 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import pino from 'pino';
+import qrcode from 'qrcode-terminal';
+import makeWASocket, {
+  DisconnectReason,
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  jidNormalizedUser,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import { AgentClient } from './agentClient.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
+
+const AUTH_DIR = path.join(PROJECT_ROOT, 'auth_info_baileys');
+const INBOX_DIR = path.join(PROJECT_ROOT, 'inbox');
+const LOG_DIR = path.join(PROJECT_ROOT, 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'bot.log');
+const ALLOW_SELF_CHAT = (process.env.ALLOW_SELF_CHAT || 'true').toLowerCase() === 'true';
+const ALLOWED_NUMBERS = parseAllowedNumbers(process.env.ALLOWED_NUMBERS || '');
+const BOT_NAME = (process.env.BOT_NAME || 'Sean').trim() || 'Sean';
+const MAX_WA_CHUNK = 3500;
+const BOT_ZERO_WIDTH_MARKER = '\u200B';
+const BOT_START_EPOCH_SEC = Math.floor(Date.now() / 1000) - 5;
+
+const agentClient = new AgentClient(PROJECT_ROOT);
+const sentMessageIds = new Set();
+
+function toUnixSeconds(ts) {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts;
+  if (typeof ts.toNumber === 'function') return ts.toNumber();
+  if (typeof ts.low === 'number') return ts.low;
+  return Number(ts) || 0;
+}
+
+function logLine(level, message) {
+  const line = `[${new Date().toISOString()}] [${level}] ${message}`;
+  if (level === 'ERROR') {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, `${line}\n`, 'utf-8');
+  } catch {
+    // Ignore file log errors
+  }
+}
+
+function parseAllowedNumbers(raw) {
+  return raw
+    .split(',')
+    .map((item) => item.replace(/\D/g, ''))
+    .filter(Boolean)
+    .flatMap((digits) => (digits.startsWith('0') ? [digits, `62${digits.slice(1)}`] : [digits]));
+}
+
+function extractPhoneDigits(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  const normalized = jidNormalizedUser(jid);
+  const local = normalized.split('@')[0] || '';
+  return local.split(':')[0].replace(/\D/g, '');
+}
+
+function unwrapMessageContent(rawMsg) {
+  if (!rawMsg) return null;
+  if (rawMsg.ephemeralMessage?.message) {
+    return unwrapMessageContent(rawMsg.ephemeralMessage.message);
+  }
+  if (rawMsg.viewOnceMessage?.message) {
+    return unwrapMessageContent(rawMsg.viewOnceMessage.message);
+  }
+  if (rawMsg.viewOnceMessageV2?.message) {
+    return unwrapMessageContent(rawMsg.viewOnceMessageV2.message);
+  }
+  return rawMsg;
+}
+
+function extractMessageText(msg) {
+  const m = unwrapMessageContent(msg.message);
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    ''
+  ).trim();
+}
+
+function extFromMime(mimeType) {
+  if (!mimeType) return '.bin';
+  if (mimeType.includes('png')) return '.png';
+  if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return '.jpg';
+  if (mimeType.includes('webp')) return '.webp';
+  if (mimeType.includes('pdf')) return '.pdf';
+  if (mimeType.includes('plain')) return '.txt';
+  return '.bin';
+}
+
+async function extractInboundAttachments(sock, msg) {
+  const m = unwrapMessageContent(msg.message);
+  if (!m) return [];
+
+  const mediaNode = m.imageMessage || m.documentMessage;
+  if (!mediaNode) return [];
+
+  const mimeType = mediaNode.mimetype || 'application/octet-stream';
+  const rawName =
+    m.documentMessage?.fileName ||
+    `wa_${Date.now()}${extFromMime(mimeType)}`;
+  const safeName = `${Date.now()}_${path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+
+  fs.mkdirSync(INBOX_DIR, { recursive: true });
+  const targetPath = path.join(INBOX_DIR, safeName);
+
+  const buffer = await downloadMediaMessage(
+    msg,
+    'buffer',
+    {},
+    {
+      logger: pino({ level: 'silent' }),
+      reuploadRequest: sock.updateMediaMessage,
+    }
+  );
+  fs.writeFileSync(targetPath, buffer);
+
+  return [
+    {
+      path: targetPath,
+      fileName: safeName,
+      mimeType,
+    },
+  ];
+}
+
+function splitMessage(text, chunkSize = MAX_WA_CHUNK) {
+  if (text.length <= chunkSize) return [text];
+  const chunks = [];
+  let remaining = text;
+  while (remaining.length > chunkSize) {
+    let splitAt = remaining.lastIndexOf('\n', chunkSize);
+    if (splitAt < chunkSize * 0.5) {
+      splitAt = chunkSize;
+    }
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+function isAuthorized(sock, msg) {
+  const remoteJid = msg.key.remoteJid;
+  if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) {
+    return false;
+  }
+
+  const ownPhoneJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  const ownLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
+  const normalizedRemote = jidNormalizedUser(remoteJid);
+  const remoteAlt = msg.key.remoteJidAlt ? jidNormalizedUser(msg.key.remoteJidAlt) : '';
+
+  if (msg.key.fromMe) {
+    if (!ALLOW_SELF_CHAT) return false;
+    return (
+      (ownPhoneJid && (normalizedRemote === ownPhoneJid || remoteAlt === ownPhoneJid)) ||
+      (ownLid && normalizedRemote === ownLid)
+    );
+  }
+
+  if (ALLOWED_NUMBERS.length === 0) {
+    return false;
+  }
+
+  const candidates = [extractPhoneDigits(remoteJid), extractPhoneDigits(remoteAlt)].filter(Boolean);
+  return candidates.some((num) => ALLOWED_NUMBERS.includes(num));
+}
+
+function rememberSentId(sent) {
+  if (sent?.key?.id) {
+    sentMessageIds.add(sent.key.id);
+    if (sentMessageIds.size > 500) {
+      const oldest = sentMessageIds.values().next().value;
+      sentMessageIds.delete(oldest);
+    }
+  }
+}
+
+async function sendTrackedReply(sock, jid, text, quotedMsg) {
+  const parts = splitMessage(text);
+  for (let i = 0; i < parts.length; i += 1) {
+    const options = i === 0 && quotedMsg ? { quoted: quotedMsg } : {};
+    const markedText = `${BOT_ZERO_WIDTH_MARKER}${parts[i]}`;
+    const sent = await sock.sendMessage(jid, { text: markedText }, options);
+    rememberSentId(sent);
+  }
+}
+
+async function sendTrackedAttachments(sock, jid, attachments, quotedMsg) {
+  for (const att of attachments) {
+    if (!att?.path || !fs.existsSync(att.path)) continue;
+    const buffer = fs.readFileSync(att.path);
+    const mime = att.mimeType || 'application/octet-stream';
+    const fileName = att.fileName || path.basename(att.path);
+
+    let sent;
+    if (mime.startsWith('image/')) {
+      sent = await sock.sendMessage(
+        jid,
+        { image: buffer, caption: `${BOT_ZERO_WIDTH_MARKER}${fileName}` },
+        quotedMsg ? { quoted: quotedMsg } : {}
+      );
+    } else if (mime.startsWith('video/')) {
+      sent = await sock.sendMessage(
+        jid,
+        { video: buffer, caption: `${BOT_ZERO_WIDTH_MARKER}${fileName}` },
+        quotedMsg ? { quoted: quotedMsg } : {}
+      );
+    } else {
+      sent = await sock.sendMessage(
+        jid,
+        { document: buffer, mimetype: mime, fileName },
+        quotedMsg ? { quoted: quotedMsg } : {}
+      );
+    }
+    rememberSentId(sent);
+  }
+}
+
+async function sendReaction(sock, jid, msgKey, emoji) {
+  try {
+    const sent = await sock.sendMessage(jid, { react: { text: emoji, key: msgKey } });
+    rememberSentId(sent);
+  } catch {
+    // Ignore reaction errors on unsupported clients
+  }
+}
+
+function helpText() {
+  return [
+    `*${BOT_NAME} (Antigravity WhatsApp Bot)*`,
+    `Kirim teks, gambar/screenshot, atau dokumen untuk dikerjakan oleh ${BOT_NAME} di PC kamu.`,
+    '',
+    '*Perintah Bot:*',
+    '• `/help` — Daftar perintah ini',
+    '• `/status` — Cek kondisi, model, browser MCP, & workspace aktif',
+    '• `/projects` — Daftar folder project di PC kamu',
+    '• `/memory` — Lihat catatan Second Brain bersama',
+    '• `/ws <path>` — Pindah workspace utama ke folder tertentu',
+    '• `/model <nama>` — Ganti model (mis. `/model gemini-3.5-flash-lite`)',
+    '• `/backend <gemini|openai>` — Ganti backend API',
+    '• `/new [perintah]` atau `/reset` — Hentikan tugas aktif & mulai sesi baru',
+    '• `/stop` — Hentikan tugas yang sedang berjalan',
+  ].join('\n');
+}
+
+async function executeQueuedTask(sock, remoteJid, msg, payload) {
+  await sendReaction(sock, remoteJid, msg.key, '⏳');
+  await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+
+  const presenceTimer = setInterval(() => {
+    sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+  }, 10_000);
+
+  const slowNoticeTimer = setTimeout(() => {
+    sendTrackedReply(
+      sock,
+      remoteJid,
+      '⏳ Masih dikerjakan di PC (butuh waktu lebih lama karena membaca file/project atau browser). Kirim `/stop` atau `/new` jika ingin membatalkan.',
+      msg
+    ).catch(() => {});
+  }, 15_000);
+
+  try {
+    const res = await agentClient.request(payload);
+    clearTimeout(slowNoticeTimer);
+    clearInterval(presenceTimer);
+
+    if (res.ok) {
+      await sendReaction(sock, remoteJid, msg.key, '✅');
+      await sendTrackedReply(sock, remoteJid, res.reply, msg);
+      if (Array.isArray(res.attachments) && res.attachments.length > 0) {
+        await sendTrackedAttachments(sock, remoteJid, res.attachments, msg);
+      }
+      logLine('INFO', `Replied to ${remoteJid} (${res.reply.length} chars)`);
+    } else {
+      await sendReaction(sock, remoteJid, msg.key, '❌');
+      await sendTrackedReply(sock, remoteJid, `❌ *Error:* ${res.error}`, msg);
+      logLine('ERROR', `Worker error: ${res.error}`);
+    }
+  } catch (err) {
+    clearTimeout(slowNoticeTimer);
+    clearInterval(presenceTimer);
+    await sendReaction(sock, remoteJid, msg.key, '❌');
+    logLine('ERROR', `Failed processing command: ${err.message}`);
+    await sendTrackedReply(sock, remoteJid, `❌ *Info:* ${err.message}`, msg);
+  } finally {
+    await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
+  }
+}
+
+async function handleIncomingMessage(sock, msg) {
+  if (!msg.message || !msg.key?.id) return;
+  if (sentMessageIds.has(msg.key.id)) return;
+
+  const msgTs = toUnixSeconds(msg.messageTimestamp);
+  if (msgTs > 0 && msgTs < BOT_START_EPOCH_SEC) {
+    return;
+  }
+
+  const text = extractMessageText(msg);
+  if (text.startsWith(BOT_ZERO_WIDTH_MARKER)) return;
+
+  const m = unwrapMessageContent(msg.message);
+  const hasSupportedMedia = Boolean(m?.imageMessage || m?.documentMessage);
+  if (!text && !hasSupportedMedia) return;
+
+  if (!isAuthorized(sock, msg)) {
+    const senderInfo = msg.key.remoteJidAlt || msg.key.remoteJid;
+    logLine('WARN', `Ignored unauthorized message from ${senderInfo} (fromMe=${msg.key.fromMe})`);
+    return;
+  }
+
+  const remoteJid = msg.key.remoteJid;
+  logLine('INFO', `Command from ${remoteJid}: ${text ? text.slice(0, 120) : '[media]'}`);
+
+  if (text === '/help' || text === '/start') {
+    await sendTrackedReply(sock, remoteJid, helpText(), msg);
+    return;
+  }
+
+  // Immediate read-only commands bypass the active chat queue.
+  if (text === '/status' || text === '/projects' || text === '/memory') {
+    const type = text.slice(1);
+    try {
+      const res = await agentClient.requestImmediate({ type });
+      const reply = res.ok ? res.reply : `❌ *Error:* ${res.error}`;
+      await sendTrackedReply(sock, remoteJid, reply, msg);
+    } catch (err) {
+      await sendTrackedReply(sock, remoteJid, `❌ *Bridge Error:* ${err.message}`, msg);
+    }
+    return;
+  }
+
+  // Immediate abort/reset commands force-restart a busy/stuck worker right away.
+  if (text === '/stop' || text === '/cancel') {
+    await sendReaction(sock, remoteJid, msg.key, '🛑');
+    await agentClient.abortAndRestart();
+    await sendTrackedReply(sock, remoteJid, '🛑 Tugas aktif dihentikan dan worker siap menerima perintah baru.', msg);
+    return;
+  }
+
+  if (text === '/new' || text === '/reset' || text.startsWith('/new ') || text.startsWith('/reset ')) {
+    const spaceIdx = text.indexOf(' ');
+    const followUpPrompt = spaceIdx > 0 ? text.slice(spaceIdx + 1).trim() : '';
+    await sendReaction(sock, remoteJid, msg.key, '🔄');
+    await agentClient.abortAndRestart();
+
+    if (!followUpPrompt && !hasSupportedMedia) {
+      await sendTrackedReply(sock, remoteJid, '🔄 Sesi baru dimulai. Silakan kirim perintah berikutnya.', msg);
+      return;
+    }
+
+    const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
+    await executeQueuedTask(sock, remoteJid, msg, {
+      type: 'chat',
+      text: followUpPrompt,
+      attachments,
+    });
+    return;
+  }
+
+  let payload;
+  if (text.startsWith('/ws ')) {
+    payload = { type: 'set_workspace', workspace: text.slice(4).trim() };
+  } else if (text === '/ws') {
+    await sendTrackedReply(sock, remoteJid, 'Format: `/ws C:\\path\\ke\\folder`', msg);
+    return;
+  } else if (text.startsWith('/model ')) {
+    payload = { type: 'set_model', model: text.slice(7).trim() };
+  } else if (text.startsWith('/backend ')) {
+    payload = { type: 'set_backend', backend: text.slice(9).trim() };
+  } else {
+    const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
+    payload = { type: 'chat', text, attachments };
+  }
+
+  await executeQueuedTask(sock, remoteJid, msg, payload);
+}
+
+async function startBot() {
+  if (ALLOWED_NUMBERS.length === 0 && !ALLOW_SELF_CHAT) {
+    logLine('WARN', 'ALLOWED_NUMBERS kosong dan ALLOW_SELF_CHAT=false. Semua pesan akan ditolak.');
+  } else if (ALLOWED_NUMBERS.length === 0) {
+    logLine('INFO', 'ALLOWED_NUMBERS kosong — hanya chat ke diri sendiri ("Message Yourself") yang diizinkan.');
+  } else {
+    logLine('INFO', `Whitelist nomor aktif: ${ALLOWED_NUMBERS.join(', ')}`);
+  }
+
+  await agentClient.start();
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    markOnlineOnConnect: false,
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      console.log('\n[wa] Scan QR code berikut lewat WhatsApp (Perangkat Tertaut / Linked Devices):\n');
+      qrcode.generate(qr, { small: true });
+    }
+
+    if (connection === 'open') {
+      logLine('INFO', `Terhubung ke WhatsApp sebagai: ${sock.user?.id || 'unknown'}`);
+    }
+
+    if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      logLine('WARN', `Koneksi terputus (code=${statusCode}). Reconnect=${shouldReconnect}`);
+      if (shouldReconnect) {
+        setTimeout(() => {
+          startBot().catch((err) => logLine('ERROR', `Reconnect error: ${err.message}`));
+        }, 3000);
+      } else {
+        logLine('WARN', 'Sesi logout. Hapus folder auth_info_baileys lalu jalankan ulang untuk scan QR baru.');
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const msg of messages) {
+      handleIncomingMessage(sock, msg).catch((err) => {
+        logLine('ERROR', `Unhandled message error: ${err.message}`);
+      });
+    }
+  });
+}
+
+process.on('SIGINT', () => {
+  console.log('\n[bridge] Shutting down...');
+  agentClient.stop();
+  process.exit(0);
+});
+
+startBot().catch((err) => {
+  logLine('ERROR', `Fatal startup error: ${err.message}`);
+  agentClient.stop();
+  process.exit(1);
+});
