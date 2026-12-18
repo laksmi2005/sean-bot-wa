@@ -16,10 +16,12 @@ from dotenv import load_dotenv
 from google.antigravity import (
     Agent,
     CapabilitiesConfig,
+    CompactionConfig,
     Document,
     Image,
     LocalAgentConfig,
     LocalOpenAIAgentConfig,
+    ToolOutputTruncationConfig,
 )
 from google.antigravity.hooks import policy
 from google.antigravity.types import McpStdioServer
@@ -287,9 +289,18 @@ class AgentSessionManager:
     self.is_busy = False
 
   def _build_config(self) -> LocalAgentConfig | LocalOpenAIAgentConfig:
+    max_mcp_bytes = int(os.getenv("MCP_MAX_OUTPUT_BYTES", "24000"))
+    max_tool_tokens = int(os.getenv("TOOL_OUTPUT_MAX_TOKENS", "6000"))
+    compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "60000"))
     common: dict[str, Any] = {
         "system_instructions": build_system_instructions(),
-        "capabilities": CapabilitiesConfig(),
+        "capabilities": CapabilitiesConfig(
+            mcp_max_output_bytes=max_mcp_bytes,
+            tool_output_truncation_config=ToolOutputTruncationConfig(
+                max_tokens=max_tool_tokens
+            ),
+        ),
+        "compaction_config": CompactionConfig(token_threshold=compact_tokens),
         "policies": [policy.allow_all()],
         "workspaces": self.workspaces,
         "mcp_servers": self.mcp_servers or None,
