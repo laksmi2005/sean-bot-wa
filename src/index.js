@@ -27,11 +27,13 @@ const ALLOWED_NUMBERS = parseAllowedNumbers(process.env.ALLOWED_NUMBERS || '');
 const BOT_NAME = (process.env.BOT_NAME || 'Sean').trim() || 'Sean';
 const MAX_WA_CHUNK = 3500;
 const MAX_INBOUND_MEDIA_BYTES = Number(process.env.MAX_INBOUND_MEDIA_MB || 15) * 1024 * 1024;
+const MESSAGE_BATCH_MS = Number(process.env.MESSAGE_BATCH_MS || 3500);
 const BOT_ZERO_WIDTH_MARKER = '\u200B';
 const BOT_START_EPOCH_SEC = Math.floor(Date.now() / 1000) - 5;
 
 const agentClient = new AgentClient(PROJECT_ROOT);
 const sentMessageIds = new Set();
+const pendingBatches = new Map();
 
 function toUnixSeconds(ts) {
   if (!ts) return 0;
@@ -386,6 +388,11 @@ async function handleIncomingMessage(sock, msg) {
 
   // Immediate abort/reset commands force-restart a busy/stuck worker right away.
   if (text === '/stop' || text === '/cancel') {
+    const existing = pendingBatches.get(remoteJid);
+    if (existing) {
+      clearTimeout(existing.timer);
+      pendingBatches.delete(remoteJid);
+    }
     await sendReaction(sock, remoteJid, msg.key, '🛑');
     await agentClient.abortAndRestart();
     await sendTrackedReply(sock, remoteJid, '🛑 Tugas aktif dihentikan dan worker siap menerima perintah baru.', msg);
@@ -393,6 +400,11 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   if (text === '/new' || text === '/reset' || text.startsWith('/new ') || text.startsWith('/reset ')) {
+    const existing = pendingBatches.get(remoteJid);
+    if (existing) {
+      clearTimeout(existing.timer);
+      pendingBatches.delete(remoteJid);
+    }
     const spaceIdx = text.indexOf(' ');
     const followUpPrompt = spaceIdx > 0 ? text.slice(spaceIdx + 1).trim() : '';
     await sendReaction(sock, remoteJid, msg.key, '🔄');
@@ -425,7 +437,8 @@ async function handleIncomingMessage(sock, msg) {
       payload = { type: 'set_backend', backend: text.slice(9).trim() };
     } else {
       const attachments = hasSupportedMedia ? await extractInboundAttachments(sock, msg) : [];
-      payload = { type: 'chat', text, attachments };
+      enqueueChatBatch(sock, remoteJid, msg, text, attachments);
+      return;
     }
   } catch (err) {
     await sendReaction(sock, remoteJid, msg.key, '❌');
@@ -434,6 +447,42 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   await executeQueuedTask(sock, remoteJid, msg, payload);
+}
+
+/**
+ * Coalesces rapid consecutive messages (e.g. forwarded file + Drive link + text)
+ * within MESSAGE_BATCH_MS into one single agent turn.
+ */
+function enqueueChatBatch(sock, remoteJid, msg, text, attachments) {
+  sendReaction(sock, remoteJid, msg.key, '⏳').catch(() => {});
+
+  let batch = pendingBatches.get(remoteJid);
+  if (!batch) {
+    batch = {
+      texts: [],
+      attachments: [],
+      lastMsg: msg,
+      timer: null,
+    };
+    pendingBatches.set(remoteJid, batch);
+  }
+
+  if (text) batch.texts.push(text);
+  if (attachments?.length) batch.attachments.push(...attachments);
+  batch.lastMsg = msg;
+
+  if (batch.timer) clearTimeout(batch.timer);
+  batch.timer = setTimeout(() => {
+    pendingBatches.delete(remoteJid);
+    const mergedText = batch.texts.join('\n').trim();
+    executeQueuedTask(sock, remoteJid, batch.lastMsg, {
+      type: 'chat',
+      text: mergedText,
+      attachments: batch.attachments,
+    }).catch((err) => {
+      logLine('ERROR', `Batch execution error: ${err.message}`);
+    });
+  }, MESSAGE_BATCH_MS);
 }
 
 async function startBot() {
