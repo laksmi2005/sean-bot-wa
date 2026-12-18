@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const DEFAULT_TIMEOUT_MS = Number(process.env.CHAT_TIMEOUT_MS || 180_000);
+const DEFAULT_TIMEOUT_MS = Number(process.env.CHAT_TIMEOUT_MS || 600_000);
 
 /**
  * Manages the persistent Python Antigravity SDK worker over JSON-lines stdio.
@@ -153,7 +153,8 @@ export class AgentClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Timeout setelah ${Math.round(timeoutMs / 1000)} detik. Kirim /stop atau /new untuk reset.`));
+        this.abortAndRestart().catch(() => {});
+        reject(new Error(`Timeout setelah ${Math.round(timeoutMs / 1000)} detik. Sesi di-reset otomatis.`));
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });

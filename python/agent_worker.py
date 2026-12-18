@@ -248,6 +248,12 @@ def collect_new_outbox_files(before: dict[str, int]) -> list[dict[str, str]]:
   for file_path, mtime_ns in sorted(after.items()):
     if file_path not in before or before[file_path] != mtime_ns:
       p = pathlib.Path(file_path)
+      if p.stat().st_size == 0:
+        continue
+      if (p.name.startswith("console-") and p.suffix == ".log") or (
+          p.name.startswith("page-") and p.suffix == ".yml"
+      ):
+        continue
       mime_type, _ = mimetypes.guess_type(str(p))
       created.append({
           "path": str(p),
