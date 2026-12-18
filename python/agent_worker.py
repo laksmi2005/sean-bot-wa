@@ -24,7 +24,7 @@ from google.antigravity import (
     ToolOutputTruncationConfig,
 )
 from google.antigravity.hooks import policy
-from google.antigravity.types import McpStdioServer
+from google.antigravity.types import McpStdioServer, SessionContinuationMode
 
 from google_workspace_tools import get_workspace_tools, is_google_authorized
 
@@ -91,7 +91,13 @@ def build_system_instructions() -> str:
       "`gdocs_read_text`, `gsheets_read_range`, `gmail_search_messages`, "
       "`gmail_read_message`, and `gmail_send_message` for Google Drive, Docs, Sheets, and Gmail.\n"
       "- Use the `playwright` MCP browser tools for web browsing, YouTube, social media, "
-      "or web tasks that require browser interaction."
+      "or web tasks that require browser interaction.\n\n"
+      "EFFICIENCY & HONESTY RULES (IMPORTANT FOR FREE TIER):\n"
+      "- Keep tool calls minimal. Do NOT scan entire folders blindly if the user's "
+      "request is ambiguous (e.g. 'itu teksnya'); ask the user to clarify.\n"
+      "- You CANNOT watch or listen to videos on TikTok/Instagram Reels. If a TikTok/IG "
+      "link only shows a video player or login wall without transcript/caption text, "
+      "say so honestly right away instead of retrying or scrolling repeatedly."
   )
 
 
@@ -283,15 +289,16 @@ class AgentSessionManager:
     self.gemini_model: str | None = os.getenv("GEMINI_MODEL") or None
     self.openai_model: str = os.getenv("OPENAI_MODEL") or "gpt-4o"
     self.openai_base_url: str = os.getenv("OPENAI_BASE_URL") or "http://localhost:11434/v1"
-    self.save_dir: str | None = os.getenv("AGENT_SAVE_DIR") or None
+    self.save_dir: str = os.getenv("AGENT_SAVE_DIR") or "./sessions"
     self._agent: Agent | None = None
+    self._conversation_id: str | None = None
     self.chat_lock = asyncio.Lock()
     self.is_busy = False
 
   def _build_config(self) -> LocalAgentConfig | LocalOpenAIAgentConfig:
-    max_mcp_bytes = int(os.getenv("MCP_MAX_OUTPUT_BYTES", "24000"))
-    max_tool_tokens = int(os.getenv("TOOL_OUTPUT_MAX_TOKENS", "6000"))
-    compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "60000"))
+    max_mcp_bytes = int(os.getenv("MCP_MAX_OUTPUT_BYTES", "12000"))
+    max_tool_tokens = int(os.getenv("TOOL_OUTPUT_MAX_TOKENS", "3000"))
+    compact_tokens = int(os.getenv("COMPACTION_TOKEN_THRESHOLD", "25000"))
     common: dict[str, Any] = {
         "system_instructions": build_system_instructions(),
         "capabilities": CapabilitiesConfig(
@@ -307,6 +314,9 @@ class AgentSessionManager:
         "skills_paths": self.skills_paths or None,
         "tools": get_workspace_tools(),
     }
+    if self._conversation_id:
+      common["conversation_id"] = self._conversation_id
+      common["session_continuation_mode"] = SessionContinuationMode.CREATE_OR_RESUME
     if self.save_dir:
       save_path = pathlib.Path(self.save_dir)
       if not save_path.is_absolute():
@@ -354,6 +364,7 @@ class AgentSessionManager:
         logging.exception("Error while closing Agent session")
 
   async def reset(self) -> None:
+    self._conversation_id = None
     await self.close()
 
   async def set_workspace(self, new_path: str) -> list[str]:
@@ -371,6 +382,7 @@ class AgentSessionManager:
       if extra.lower() != primary.lower():
         updated.append(extra)
     self.workspaces = updated
+    self._conversation_id = None
     await self.close()
     return self.workspaces
 
@@ -382,6 +394,7 @@ class AgentSessionManager:
       self.openai_model = cleaned
     else:
       self.gemini_model = cleaned
+    self._conversation_id = None
     await self.close()
     return cleaned
 
@@ -390,6 +403,7 @@ class AgentSessionManager:
     if cleaned not in ("gemini", "openai"):
       raise ValueError("Backend harus `gemini` atau `openai`.")
     self.backend = cleaned
+    self._conversation_id = None
     await self.close()
     return cleaned
 
@@ -398,18 +412,25 @@ class AgentSessionManager:
   ) -> tuple[str, list[dict[str, str]]]:
     async with self.chat_lock:
       self.is_busy = True
+      agent: Agent | None = None
       try:
         before = snapshot_outbox()
         agent = await self.ensure_started()
+        if agent.conversation_id:
+          self._conversation_id = agent.conversation_id
         content = build_chat_content(prompt, attachments)
         response = await agent.chat(content)
         text = await response.text()
+        if agent.conversation_id:
+          self._conversation_id = agent.conversation_id
         outbox_files = collect_new_outbox_files(before)
         reply_text = text.strip() if text else "(Selesai tanpa output teks)"
         return reply_text, outbox_files
       except Exception:
+        if agent is not None and agent.conversation_id:
+          self._conversation_id = agent.conversation_id
         # Reset the underlying localharness connection if a turn fails
-        # (e.g. 429 rate limit or closed websocket) so the next message recovers cleanly.
+        # (e.g. 429 rate limit or closed websocket) while keeping conversation_id to resume.
         await self.close()
         raise
       finally:
