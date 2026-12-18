@@ -37,6 +37,7 @@ from google.antigravity.types import (
 
 from background_jobs import BackgroundJobManager
 from google_workspace_tools import get_workspace_tools, is_google_authorized
+from run_notebook import summarize_notebook
 
 # Keep stdout strictly reserved for JSON-lines IPC with Node.js.
 logging.basicConfig(
@@ -114,9 +115,10 @@ def build_system_instructions() -> str:
       "completion inside a chat turn. Start them via `start_background_job(...)` and "
       "reply right away with the Job ID. Background jobs report progress automatically "
       "every few minutes and when finished without consuming LLM tokens.\n"
-      f"- To run a `.ipynb` notebook locally with per-cell progress, use `{PROJECT_ROOT / 'python' / 'run_notebook.py'}` "
-      "with the active Python executable inside `start_background_job`.\n"
-      "- You can also send immediate mid-turn progress messages via `send_whatsapp_update(message)`."
+      f"- To inspect or run a `.ipynb` notebook locally, prefer `inspect_notebook(path)` "
+      "and `run_notebook_bg(path, workdir)` instead of reading raw `.ipynb` JSON.\n"
+      "- Always finish your response with a clear Indonesian summary for the user "
+      "after running tools."
   )
 
 
@@ -421,12 +423,54 @@ class AgentSessionManager:
       """
       return jm.send_whatsapp_update(message=message)
 
+    def inspect_notebook(notebook_path: str) -> str:
+      """Returns a compact summary of code cells and imports in a .ipynb notebook.
+
+      Args:
+        notebook_path: Path to the .ipynb file (e.g. in inbox or workspace).
+      """
+      nb = pathlib.Path(notebook_path.strip()).expanduser()
+      if not nb.is_file():
+        return f"Notebook tidak ditemukan: {nb}"
+      return summarize_notebook(nb.resolve())
+
+    async def run_notebook_bg(
+        notebook_path: str,
+        workdir: str = "",
+        notify_every_minutes: int = 5,
+    ) -> str:
+      """Runs a .ipynb notebook locally in the background with per-cell progress notifications.
+
+      Args:
+        notebook_path: Path to the .ipynb file to execute.
+        workdir: Working directory where input data files live (defaults to notebook folder).
+        notify_every_minutes: Interval in minutes for progress updates to WhatsApp.
+      """
+      nb = pathlib.Path(notebook_path.strip()).expanduser()
+      if not nb.is_file():
+        return f"Notebook tidak ditemukan: {nb}"
+      nb_resolved = nb.resolve()
+      wd = workdir.strip() or str(nb_resolved.parent)
+      runner = PROJECT_ROOT / "python" / "run_notebook.py"
+      if IS_WINDOWS:
+        cmd = f'& "{sys.executable}" "{runner}" "{nb_resolved}" "{wd}"'
+      else:
+        cmd = f'"{sys.executable}" "{runner}" "{nb_resolved}" "{wd}"'
+      return await jm.start_job(
+          command=cmd,
+          label=f"notebook {nb_resolved.name}",
+          cwd=wd,
+          notify_every_minutes=notify_every_minutes,
+      )
+
     return [
         start_background_job,
         list_background_jobs,
         get_background_job_log,
         stop_background_job,
         send_whatsapp_update,
+        inspect_notebook,
+        run_notebook_bg,
     ]
 
   def _build_config(self) -> LocalAgentConfig | LocalOpenAIAgentConfig:
@@ -542,6 +586,34 @@ class AgentSessionManager:
     await self.close()
     return cleaned
 
+  def _summarize_turn_steps(self, steps: list[Any]) -> str:
+    """Fallback summary when the model ends a turn after tool calls without final text."""
+    tool_names: list[str] = []
+    errors: list[str] = []
+    notes: list[str] = []
+    for st in steps:
+      for tc in getattr(st, "tool_calls", None) or []:
+        if getattr(tc, "name", None):
+          tool_names.append(tc.name)
+      if getattr(st, "error", None):
+        errors.append(str(st.error))
+      if getattr(st, "content", None) and not getattr(st, "tool_calls", None):
+        txt = str(st.content).strip()
+        if txt:
+          notes.append(txt)
+
+    if notes:
+      return notes[-1]
+    if errors:
+      return f"Proses terhenti karena error: {errors[-1]}"
+    if tool_names:
+      unique_tools = ", ".join(dict.fromkeys(tool_names))
+      return (
+          f"Agen sudah menjalankan tool ({unique_tools}), tetapi tidak menghasilkan "
+          "ringkasan akhir. Coba kirim `/jobs` atau tanyakan lanjutannya."
+      )
+    return "Agen selesai tanpa menghasilkan teks jawaban. Coba kirim ulang perintah yang lebih spesifik."
+
   async def chat(
       self, prompt: str, attachments: list[dict[str, Any]] | None = None
   ) -> tuple[str, list[dict[str, str]]]:
@@ -553,13 +625,18 @@ class AgentSessionManager:
         agent = await self.ensure_started()
         if agent.conversation_id:
           self._conversation_id = agent.conversation_id
+        history_start = len(agent.conversation.history)
         content = build_chat_content(prompt, attachments)
         response = await agent.chat(content)
         text = await response.text()
         if agent.conversation_id:
           self._conversation_id = agent.conversation_id
         outbox_files = collect_new_outbox_files(before)
-        reply_text = text.strip() if text else "(Selesai tanpa output teks)"
+        reply_text = (
+            text.strip()
+            if text and text.strip()
+            else self._summarize_turn_steps(agent.conversation.history[history_start:])
+        )
         return reply_text, outbox_files
       except Exception:
         if agent is not None and agent.conversation_id:

@@ -4,9 +4,41 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import time
+
+
+def summarize_notebook(nb_path: pathlib.Path) -> str:
+  """Produces a compact summary of code cells and imports from an .ipynb file."""
+  data = json.loads(nb_path.read_text(encoding="utf-8"))
+  cells = data.get("cells", [])
+  code_cells = [
+      (idx + 1, cell)
+      for idx, cell in enumerate(cells)
+      if cell.get("cell_type") == "code"
+  ]
+
+  imports: set[str] = set()
+  cell_previews: list[str] = []
+  for pos, (orig_idx, cell) in enumerate(code_cells, start=1):
+    raw_source = cell.get("source", "")
+    code = "".join(raw_source) if isinstance(raw_source, list) else str(raw_source)
+    lines = [ln.strip() for ln in code.splitlines() if ln.strip()]
+    for ln in lines:
+      m = re.match(r"^(?:import|from)\s+([a-zA-Z0-9_]+)", ln)
+      if m:
+        imports.add(m.group(1))
+    preview = " / ".join(lines[:2])[:120] if lines else "(kosong)"
+    cell_previews.append(f"• Cell {pos}/{len(code_cells)} (#{orig_idx}): {preview}")
+
+  imp_str = ", ".join(sorted(imports)) if imports else "-"
+  return (
+      f"Notebook: `{nb_path.name}` ({len(code_cells)} code cells)\n"
+      f"Imports: {imp_str}\n"
+      + "\n".join(cell_previews[:30])
+  )
 
 
 def _run_shell_magic(cmd: str, cwd: pathlib.Path) -> None:
